@@ -114,7 +114,7 @@ function loadContentScript() {
 }
 
 function makePanel() {
-  return { id: 'youtube-unwatched-opener-playlist-panel', _pendingToggles: [], _playlistBusy: false, _isEmbedding: false };
+  return { id: 'youtube-unwatched-opener-playlist-panel', _videoId: 'vid1', _pendingToggles: [], _playlistBusy: false, _isEmbedding: false };
 }
 
 test('自動削除の表示は r キーで外す時と同じ（右上・中央とも、文言・種類・表示時間が一致）', async () => {
@@ -182,7 +182,7 @@ test('パネルが無い時も、r キーの完了を待ってから自動削除
   assert.deepEqual(env.goSignals(), ['vid1:1'], 'r キーの完了後に合図を返す');
 
   // 自動削除の完了待ちの間に r キーを押す → 自動削除の後に回る
-  env.run(`var __toggled = []; findDirectSaveButton = () => { __toggled.push('direct'); return null; };`);
+  env.run(`waitForSaveReady = () => Promise.resolve(); var __toggled = []; findDirectSaveButton = () => { __toggled.push('direct'); return null; };`);
   env.run('togglePlaylist(WATCH_LATER_TARGET)');
   assert.deepEqual(env.run('__toggled'), [], '自動削除の完了前は r キーの切り替えを始めない');
   assert.deepEqual(env.calls.at(-2), ['toast.update', '前の操作の完了後に後で見るを切り替えます', 'pending', 10000]);

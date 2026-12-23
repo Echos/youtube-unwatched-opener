@@ -74,28 +74,35 @@ function debugLog(...args) {
   if (settings.debugMode) console.log(...args);
 }
 
-// MutationObserverベースの要素出現待機ユーティリティ
-function waitForElement(selector, options = {}) {
-  const { timeout = 5000, root = document, contentCheck = null } = options;
+// find() が値を返すまで DOM の変化のたびに調べて待つ
+// timeout: 0 なら期限なし / isCancelled: true を返したら待つのをやめて reject する
+function waitForCondition(find, { timeout = 0, isCancelled = null, label = '' } = {}) {
   return new Promise((resolve, reject) => {
-    const check = (el) => el && (!contentCheck || contentCheck(el));
-    const existing = root.querySelector(selector);
-    if (existing && check(existing)) return resolve(existing);
-
-    const observeRoot = (root.nodeType === Node.DOCUMENT_NODE) ? root.body : root;
-    const observer = new MutationObserver(() => {
-      const el = root.querySelector(selector);
-      if (el && check(el)) {
-        observer.disconnect();
-        clearTimeout(timer);
-        resolve(el);
-      }
+    let observer = null;
+    let timer = null;
+    const finish = (settle, value) => {
+      if (observer) observer.disconnect();
+      clearTimeout(timer);
+      settle(value);
+      return true;
+    };
+    const check = () => {
+      if (isCancelled && isCancelled()) return finish(reject, new Error(`cancelled: ${label}`));
+      const found = find();
+      return found ? finish(resolve, found) : false;
+    };
+    if (check()) return;
+    // ポップアップは要素を使い回して style の変更だけで開くことがあるため、属性も監視する
+    observer = new MutationObserver(check);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'hidden', 'class', 'aria-hidden', 'aria-label', 'video-id']
     });
-    observer.observe(observeRoot, { childList: true, subtree: true });
-    const timer = setTimeout(() => {
-      observer.disconnect();
-      reject(new Error(`waitForElement timeout: ${selector}`));
-    }, timeout);
+    if (timeout > 0) {
+      timer = setTimeout(() => finish(reject, new Error(`timeout: ${label}`)), timeout);
+    }
   });
 }
 
@@ -1545,36 +1552,15 @@ function isValidPlaylistDialog(el) {
   return true;
 }
 
-// プレイリストダイアログの出現を MutationObserver で待機
-// preClickVisible: クリック前から可視だった要素の Set（誤検出防止）
-function waitForPlaylistDialog(timeout = 8000, preClickVisible = new Set()) {
+// 表示中のプレイリストダイアログを探す（自パネル内のクローンは除く）
+function findOpenPlaylistDialog() {
   const ownPanel = document.getElementById(PANEL_ID);
-  // 自パネル内の要素は除外（クローン要素を誤検知しないため）
-  const isNew = (el) => !preClickVisible.has(el) && !(ownPanel && ownPanel.contains(el)) && isValidPlaylistDialog(el);
-  return new Promise((resolve, reject) => {
-    for (const sel of PLAYLIST_DIALOG_SELECTORS) {
-      for (const el of document.querySelectorAll(sel)) {
-        if (isNew(el)) return resolve(el);
-      }
+  for (const sel of PLAYLIST_DIALOG_SELECTORS) {
+    for (const el of document.querySelectorAll(sel)) {
+      if (!(ownPanel && ownPanel.contains(el)) && isValidPlaylistDialog(el)) return el;
     }
-    const obs = new MutationObserver(() => {
-      for (const sel of PLAYLIST_DIALOG_SELECTORS) {
-        for (const el of document.querySelectorAll(sel)) {
-          if (isNew(el)) {
-            obs.disconnect();
-            clearTimeout(timer);
-            resolve(el);
-            return;
-          }
-        }
-      }
-    });
-    obs.observe(document.body, { childList: true, subtree: true });
-    const timer = setTimeout(() => {
-      obs.disconnect();
-      reject(new Error('waitForPlaylistDialog timeout'));
-    }, timeout);
-  });
+  }
+  return null;
 }
 
 // パネル表示用のクローンを生成しスタイルを適用
@@ -1860,44 +1846,65 @@ function mountDialogClone(panel, originalDialog) {
   console.log('[SUCCESS] プレイリストパネル: クローンのマウントが完了しました');
 }
 
-// パネル削除時のクリーンアップ（Observer 停止・オリジナル非表示）
+// YouTube の保存ダイアログを閉じ、パネルが付けたスタイルを外す
+// 閉じるボタンが無いダイアログは外側のクリックで閉じる（close() メソッドは隔離ワールドから見えない）
+function closePlaylistDialog(dialog, wrapper = null) {
+  const closeBtn = dialog.querySelector(
+    '#close-button button, button[aria-label*="閉じる"], button[aria-label*="Close"], button[aria-label*="Cancel"]'
+  );
+  if (closeBtn) closeBtn.click();
+  else document.body.click();
+  // YouTube が残す max-height なども次に開く時にサイズ0のままになる原因になるため、丸ごと外す
+  dialog.removeAttribute('style');
+  // ラッパーの display: none は YouTube が閉じた状態を表すので残す
+  if (wrapper) {
+    wrapper.style.removeProperty('visibility');
+    wrapper.style.removeProperty('pointer-events');
+  }
+}
+
+// パネル削除時のクリーンアップ（Observer 停止・オリジナルを閉じる）
 function teardownPlaylistPanel(panel) {
+  if (panel._fallbackObserver) {
+    panel._fallbackObserver.disconnect();
+    panel._fallbackObserver = null;
+  }
   const state = playlistPanelState.get(panel);
   if (!state) return;
   const { originalDialog, dialogWrapper, backdropObserver, syncObserver, bodyObserver } = state;
   if (syncObserver) syncObserver.disconnect();
   if (bodyObserver) bodyObserver.disconnect();
   if (backdropObserver) backdropObserver.disconnect();
-  if (panel._fallbackObserver) {
-    panel._fallbackObserver.disconnect();
-    panel._fallbackObserver = null;
-  }
-  // オリジナルダイアログのスタイルをリセットして YouTube の閉じる機構で閉じる
-  if (originalDialog && document.contains(originalDialog)) {
-    // YouTube 側の状態を正常にクローズ
-    // 新UI（yt-sheet-view-model / ytContextualSheetLayoutContentContainer）には
-    // 従来の閉じるボタンが存在しないため、dialogWrapper（tp-yt-iron-dropdown 等）の
-    // iron-overlay-behavior 由来の close() を使う。
-    if (dialogWrapper && document.contains(dialogWrapper) && typeof dialogWrapper.close === 'function') {
-      dialogWrapper.close();
-    } else {
-      const closeBtn = originalDialog.querySelector(
-        '#close-button button, button[aria-label*="閉じる"], button[aria-label*="Close"], button[aria-label*="Cancel"]'
-      );
-      if (closeBtn) closeBtn.click();
-    }
-    // originalDialog / dialogWrapper のインラインスタイルを丸ごと除去する。
-    // position/opacity 等の個別プロパティだけをリセットしても、YouTube 側が
-    // クローズ時に max-height 等の別プロパティをインラインで残すため、
-    // それが残留したまま次の動画でダイアログが開けなくなる（サイズ0のまま固着する）。
-    // YouTube は再オープン時に必要なスタイルを自身で再計算・再設定するため、
-    // 丸ごと除去しても問題ない。
-    originalDialog.removeAttribute('style');
-    if (dialogWrapper && document.contains(dialogWrapper)) {
-      dialogWrapper.removeAttribute('style');
-    }
-  }
+  if (originalDialog && document.contains(originalDialog)) closePlaylistDialog(originalDialog, dialogWrapper);
   playlistPanelState.delete(panel);
+}
+
+function removePlaylistPanel(panel) {
+  teardownPlaylistPanel(panel);
+  if (panel._layoutObserver) panel._layoutObserver.disconnect();
+  panel.remove();
+}
+
+// 動画ページの右列。一覧ページにも #secondary があり、画面遷移の後も隠れて残るため、動画ページのものに限る
+function findWatchSecondary() {
+  return document.querySelector('ytd-watch-flexy #secondary');
+}
+
+// パネルを右列の先頭に置く。幅が狭い1列表示では YouTube が右列ごと隠すため、動画の題名と説明の下に置く。
+// 右列が固定パネルの表示では #secondary が動画の上まで広がるため、その内側の #secondary-inner に置く
+function placePlaylistPanel(panel) {
+  const metadata = document.querySelector('ytd-watch-flexy[is-single-column] #below ytd-watch-metadata');
+  const secondary = document.querySelector('ytd-watch-flexy[using-fixed-panel] #secondary-inner') || findWatchSecondary();
+  if (metadata) {
+    if (metadata.nextElementSibling === panel) return;
+    metadata.after(panel);
+  } else {
+    if (!secondary || panel.parentElement === secondary) return;
+    secondary.prepend(panel);
+  }
+  // 移動するとクローン内のカスタム要素が中身を失うため、写し直す
+  const state = playlistPanelState.get(panel);
+  if (state) state.resync();
 }
 
 // ボタンが実際に画面上に表示されているか確認
@@ -1995,62 +2002,107 @@ function findPlaylistMenuButton() {
   return null;
 }
 
-// クリック前に可視状態の tp-yt-iron-dropdown を記録（誤検出防止）
-function getVisibleDropdowns() {
-  return new Set(
-    Array.from(document.querySelectorAll('tp-yt-iron-dropdown')).filter(el =>
-      el.offsetWidth > 0 && el.offsetHeight > 0 &&
-      window.getComputedStyle(el).display !== 'none'
-    )
-  );
+// 「…」メニューの中の保存項目を検索（表示中のポップアップだけを対象にする）
+const SAVE_MENU_ITEM_SELECTOR = [
+  'ytd-menu-service-item-renderer',
+  'ytd-menu-navigation-item-renderer',
+  'yt-list-item-view-model',
+  'tp-yt-paper-item'
+].map(tag => `ytd-popup-container ${tag}`).join(', ');
+
+function findSaveMenuItem() {
+  const names = ['保存', 'save', '再生リストに保存', 'save to playlist'];
+  let partial = null;
+  for (const item of document.querySelectorAll(SAVE_MENU_ITEM_SELECTOR)) {
+    // 保存ダイアログの中のプレイリスト名（「後で見る」など）はメニュー項目ではない
+    if (item.closest('toggleable-list-item-view-model')) continue;
+    const text = (item.textContent || item.getAttribute('aria-label') || '').trim().toLowerCase();
+    const isExact = names.includes(text);
+    if (!isExact && !/保存|save|watch ?later/.test(text)) continue;
+    if (!isButtonVisible(item)) continue;
+    if (isExact) return item;
+    partial = partial || item;
+  }
+  return partial;
+}
+
+// 動画ページの操作ボタンが videoId の動画のものになるまで待つ
+// 画面遷移では URL が先に変わり、保存ボタンは前の動画のまま残る。ytd-watch-metadata の
+// video-id はボタンの中身と同時に切り替わるため、これで見分ける
+const WATCH_VIDEO_ID_FALLBACK_MS = 10000;
+
+function waitForWatchActions(videoId, isCurrent) {
+  const startedAt = Date.now();
+  return waitForCondition(() => {
+    const metadata = document.querySelector('ytd-watch-flexy:not([hidden]) ytd-watch-metadata');
+    if (!metadata || !metadata.querySelector('#actions button[aria-label]')) return null;
+    const shownId = metadata.getAttribute('video-id');
+    if (shownId) return shownId === videoId ? metadata : null;
+    return Date.now() - startedAt >= WATCH_VIDEO_ID_FALLBACK_MS ? metadata : null;
+  }, { isCancelled: () => !isCurrent(), label: '動画の操作ボタン' });
+}
+
+// 今の動画の保存ダイアログを開く操作をする
+// （幅が足りない時や操作ボタンが多い動画では、保存は「…」メニューの中にある）
+async function clickSaveButton(isCurrent) {
+  const directBtn = findDirectSaveButton();
+  if (directBtn) {
+    console.log(`[INFO] 保存ダイアログ: 直接保存ボタンをクリック (aria-label: "${directBtn.getAttribute('aria-label')}")`);
+    directBtn.click();
+    return;
+  }
+
+  let item = findSaveMenuItem();
+  if (!item) {
+    const menuBtn = findPlaylistMenuButton();
+    if (!menuBtn) throw new Error('保存ボタンもメニューボタンも見つかりませんでした');
+    menuBtn.click();
+    try {
+      item = await waitForCondition(findSaveMenuItem, {
+        timeout: 3000, isCancelled: () => !isCurrent(), label: 'メニュー内の保存項目'
+      });
+    } catch (err) {
+      document.body.click();
+      throw err;
+    }
+  }
+  console.log('[INFO] 保存ダイアログ: メニュー内の保存項目をクリック');
+  (item.querySelector('tp-yt-paper-item, button') || item).click();
+}
+
+// 保存ボタンを押してからダイアログが開くまでの Promise
+let dialogOpening = null;
+
+// 今の動画の保存ボタンを押してよい状態になるまで待つ
+async function waitForSaveReady(videoId, isCurrent) {
+  await waitForWatchActions(videoId, isCurrent);
+  // 前の動画で押した保存の応答は、移動した後にも届いてダイアログを開く。
+  // 今の動画の一覧と取り違えないよう、それを閉じ終えてから押す
+  while (dialogOpening) await dialogOpening.catch(() => {});
+  // 閉じる操作の直後はまだ表示中なので、消えるまで待たないと次に開くダイアログと取り違える
+  await waitForCondition(() => !findOpenPlaylistDialog(), {
+    timeout: 2000, isCancelled: () => !isCurrent(), label: '前のダイアログが閉じる'
+  }).catch(() => {});
+  if (!isCurrent()) throw new Error('cancelled');
 }
 
 // 保存ボタンをクリックしてプレイリストダイアログを取得して返す
-async function findAndClickSaveButton() {
-  // ytd-watch-metadata の #actions にアクションボタンが揃うまで待機
-  await waitForElement('ytd-watch-metadata', {
-    timeout: 10000,
-    contentCheck: (el) => {
-      const actions = el.querySelector('#actions');
-      return actions !== null && actions.querySelector('button[aria-label]') !== null;
-    }
-  }).catch(() => {}); // タイムアウト時も続行
+async function findAndClickSaveButton(videoId, isCurrent) {
+  await waitForSaveReady(videoId, isCurrent);
 
-  // 直接保存ボタン経由
-  const directBtn = findDirectSaveButton();
-  if (directBtn) {
-    console.log(`[INFO] プレイリストパネル: 直接保存ボタン発見 (aria-label: "${directBtn.getAttribute('aria-label')}")`);
-    const preClick = getVisibleDropdowns();
-    savedFocusBeforePlaylistPanel = document.activeElement;
-    directBtn.click();
-    return waitForPlaylistDialog(8000, preClick);
-  }
-
-  console.log('[WARNING] プレイリストパネル: 直接保存ボタンが見つかりません。メニュー経由を試行');
-
-  // メニュー経由
-  const menuBtn = findPlaylistMenuButton();
-  if (menuBtn) {
-    console.log(`[INFO] プレイリストパネル: メニューボタン発見 (aria-label: "${menuBtn.getAttribute('aria-label')}")`);
-    menuBtn.click();
-    const menuSaveItem = await waitForElement(
-      'menuitem, [role="menuitem"], ytd-menu-service-item-renderer, ytd-menu-navigation-item-renderer, tp-yt-paper-item, yt-formatted-string',
-      {
-        timeout: 3000,
-        contentCheck: (el) => {
-          const text = (el.textContent || el.getAttribute('aria-label') || '').toLowerCase();
-          return text.includes('保存') || text.includes('save') ||
-                 text.includes('watch later') || text.includes('watchlater');
-        }
-      }
-    );
-    console.log('[INFO] プレイリストパネル: メニュー内保存項目発見');
-    savedFocusBeforePlaylistPanel = document.activeElement;
-    menuSaveItem.click();
-    return waitForPlaylistDialog(8000);
-  }
-
-  throw new Error('保存ボタンもメニューボタンも見つかりませんでした');
+  savedFocusBeforePlaylistPanel = document.activeElement;
+  const opening = clickSaveButton(isCurrent)
+    .then(() => waitForCondition(findOpenPlaylistDialog, { timeout: 8000, label: 'プレイリストダイアログ' }))
+    .then((dialog) => {
+      if (isCurrent()) return dialog;
+      closePlaylistDialog(dialog);
+      throw new Error('cancelled');
+    })
+    .finally(() => {
+      dialogOpening = null;
+    });
+  dialogOpening = opening;
+  return opening;
 }
 
 // エラー表示と再試行ボタン、フォールバック Observer の設定
@@ -2101,10 +2153,9 @@ function handlePlaylistDialog(target) {
     '#dialog, ' +
     '.ytContextualSheetLayoutContentContainer';
 
-  return waitForElement(dialogSelector, {
-    timeout: 5000,
-    contentCheck: (el) => el.offsetWidth > 0 && el.offsetHeight > 0 && !!findPlaylistItem(el, target)
-  })
+  return waitForCondition(() => Array.from(document.querySelectorAll(dialogSelector)).find(
+    (el) => el.offsetWidth > 0 && el.offsetHeight > 0 && !!findPlaylistItem(el, target)
+  ), { timeout: 5000, label: '保存ダイアログ' })
   .then(dialog => {
     const item = findPlaylistItem(dialog, target);
     clickPlaylistItem(item);
@@ -2225,11 +2276,15 @@ function trackPlaylistToggle(panel, target, expected, completion = null) {
       // 完了後の取り直しが終わるまで処理中表示を維持し、埋め込み完了時に実際の状態で確定させる
       embedPlaylistDialog(panel, { keepCurrentContent: true });
     }
-    playlistTogglesInFlight = Math.max(0, playlistTogglesInFlight - 1);
-    if (playlistTogglesInFlight === 0) {
-      afterPlaylistToggles.splice(0).forEach(entry => entry.run());
-    }
+    endPlaylistToggle();
   });
+}
+
+function endPlaylistToggle() {
+  playlistTogglesInFlight = Math.max(0, playlistTogglesInFlight - 1);
+  if (playlistTogglesInFlight === 0) {
+    afterPlaylistToggles.splice(0).forEach(entry => entry.run());
+  }
 }
 
 // 埋め込み完了（または失敗）時に、処理中表示を解除して実際の状態を表示する
@@ -2262,6 +2317,8 @@ function togglePlaylist(target) {
   console.log(`[プレイリスト切り替え] ${target.label} の切り替えを開始`);
 
   // 1. プレイリストパネルがある場合はオリジナルダイアログを直接操作
+  // 画面遷移の直後は前の動画のパネルが残っていることがあるため、今の動画のものにしてから操作する
+  updatePlaylistPanelForNewVideo();
   const playlistPanel = document.getElementById(PANEL_ID);
   // パネルが無い時も、前の切り替え（自動削除を含む）が完了するまで待つ
   if (!playlistPanel && playlistTogglesInFlight > 0) {
@@ -2301,47 +2358,24 @@ function togglePlaylist(target) {
     console.log('[プレイリスト切り替え] パネルはあるがオリジナルダイアログへの参照がありません');
   }
 
-  // 2. 直接表示されている「保存」ボタンを探す（可視状態のもののみ）
-  const directSaveBtn = findDirectSaveButton();
-  if (directSaveBtn) {
-    console.log('[プレイリスト切り替え] 直接表示の保存ボタンをクリック');
-    directSaveBtn.click();
-    toggleInOpenedDialog(target);
-    return;
-  }
-
-  // 3. メニュー（三点リーダー）内の保存ボタンを探す
-  const menuBtn = findPlaylistMenuButton();
-  if (menuBtn) {
-    console.log('[プレイリスト切り替え] メニューボタンをクリック');
-    menuBtn.click();
-    notifyPlaylistStatus(`${target.label}を更新中…`, 'pending', 10000, { fresh: true });
-
-    waitForElement('ytd-menu-service-item-renderer, tp-yt-paper-item, ytd-menu-navigation-item-renderer, yt-list-item-view-model', {
-      timeout: 3000,
-      contentCheck: (el) => {
-        const t = (el.textContent || el.getAttribute('aria-label') || '').toLowerCase();
-        return t.includes('保存') || t.includes('save') || (t.includes('watch') && t.includes('later'));
-      }
+  // 2. 保存ボタン（畳まれていれば「…」メニューの中の保存）からダイアログを開いて切り替える
+  const videoId = getCurrentVideoId();
+  playlistTogglesInFlight++;
+  notifyPlaylistStatus(`${target.label}を更新中…`, 'pending', 10000, { fresh: true });
+  const isCurrent = () => getCurrentVideoId() === videoId;
+  waitForSaveReady(videoId, isCurrent)
+    .then(() => clickSaveButton(isCurrent))
+    .then(() => toggleInOpenedDialog(target))
+    .catch((err) => {
+      console.log('[プレイリスト切り替え]', err.message);
+      notifyPlaylistStatus('保存ボタンが見つかりませんでした', 'error', 3000);
     })
-    .then(item => {
-      console.log('[プレイリスト切り替え] メニュー内の保存項目をクリック');
-      item.click();
-      toggleInOpenedDialog(target);
-    })
-    .catch(() => {
-      console.log('[プレイリスト切り替え] メニュー内に保存項目が見つかりません');
-      notifyPlaylistStatus('保存メニューが見つかりませんでした', 'error', 3000);
-    });
-  } else {
-    console.log('[プレイリスト切り替え] メニューボタンが見つかりませんでした');
-    notifyPlaylistStatus('保存ボタンが見つかりませんでした', 'error', 3000, { fresh: true });
-  }
+    .then(endPlaylistToggle);
 }
 
 // パネルを経由せず、保存ボタンで開いたダイアログで切り替える
 function toggleInOpenedDialog(target) {
-  handlePlaylistDialog(target).then((toggled) => {
+  return handlePlaylistDialog(target).then((toggled) => {
     if (toggled) {
       trackPlaylistToggle(document.getElementById(PANEL_ID), target, null);
     } else {
@@ -2368,55 +2402,20 @@ function createPlaylistPanel() {
     return;
   }
 
-  const existingPanel = document.getElementById('youtube-unwatched-opener-playlist-panel');
+  const videoId = getCurrentVideoId();
+  const existingPanel = document.getElementById(PANEL_ID);
   if (existingPanel) {
+    if (existingPanel._videoId === videoId) return;
+    removePlaylistPanel(existingPanel);
+  }
+
+  if (!findWatchSecondary()) {
+    console.log('[ERROR] プレイリストパネル: 動画ページの右列が見つかりません。パネル作成を中止します。');
     return;
   }
-  
-  // より包括的なセレクタでsecondary要素を探す
-  const secondarySelectors = [
-    '#secondary',
-    '#secondary-inner', 
-    '#secondary #secondary-inner',
-    'div[id="secondary"]',
-    'ytd-watch-flexy #secondary',
-    'ytd-watch-flexy #secondary-inner',
-    '#columns #secondary',
-    '#columns ytd-secondary-column-renderer',
-    'ytd-secondary-column-renderer',
-    '[slot="secondary"]',
-    '#related',
-    '#sidebar',
-    '.watch-sidebar',
-    '.ytd-watch-flexy #secondary',
-    '.ytd-watch-flexy #secondary-inner'
-  ];
-  
-  let secondary = null;
-  for (const selector of secondarySelectors) {
-    secondary = document.querySelector(selector);
-    if (secondary) {
-      break;
-    }
-  }
-
-  if (!secondary) {
-    // フォールバック：ytd-watch-flexyの最初の子要素を使用
-    const watchFlexy = document.querySelector('ytd-watch-flexy');
-    if (watchFlexy) {
-      const columns = watchFlexy.querySelector('#columns');
-      if (columns && columns.children.length >= 2) {
-        secondary = columns.children[1]; // 通常は2番目の列がsecondary
-      }
-    }
-
-    if (!secondary) {
-      console.log('[ERROR] プレイリストパネル: secondary要素が見つかりません。パネル作成を中止します。');
-      return;
-    }
-  }
   const panel = document.createElement('div');
-  panel.id = 'youtube-unwatched-opener-playlist-panel';
+  panel.id = PANEL_ID;
+  panel._videoId = videoId;
   panel.innerHTML = `
     <div class="panel-header">
       <div class="panel-header-titles">
@@ -2432,18 +2431,17 @@ function createPlaylistPanel() {
     </div>
   `;
   
-  // パネルの挿入位置を改善
-  if (secondary.firstChild) {
-    secondary.insertBefore(panel, secondary.firstChild);
-  } else {
-    secondary.appendChild(panel);
-  }
+  placePlaylistPanel(panel);
+  panel._layoutObserver = new MutationObserver(() => placePlaylistPanel(panel));
+  panel._layoutObserver.observe(document.querySelector('ytd-watch-flexy'), {
+    attributes: true,
+    attributeFilter: ['is-single-column', 'using-fixed-panel']
+  });
 
   const toggleButton = document.getElementById('toggle-playlist-panel');
   if (toggleButton) {
     toggleButton.addEventListener('click', () => {
-      teardownPlaylistPanel(panel);
-      panel.remove();
+      removePlaylistPanel(panel);
       document.body.focus();
     });
   }
@@ -2453,6 +2451,10 @@ function createPlaylistPanel() {
 
 async function embedPlaylistDialog(panel, options = {}) {
   if (panel._isEmbedding) return;
+  // 動画が変わった、またはパネルが閉じられたら、この埋め込みは途中でやめる
+  const videoId = panel._videoId;
+  const isCurrent = () => document.contains(panel) && getCurrentVideoId() === videoId;
+  if (!isCurrent()) return;
   panel._isEmbedding = true;
 
   const container = panel.querySelector('.playlist-dialog-container');
@@ -2491,9 +2493,10 @@ async function embedPlaylistDialog(panel, options = {}) {
 
   let retryScheduled = false;
   try {
-    const originalDialog = await findAndClickSaveButton();
+    const originalDialog = await findAndClickSaveButton(videoId, isCurrent);
     mountDialogClone(panel, originalDialog);
   } catch (err) {
+    if (!isCurrent()) return;
     console.log('[ERROR] プレイリストパネル:', err.message);
     if (settings.debugMode) {
       [...PLAYLIST_DIALOG_SELECTORS, 'ytd-popup-container', 'tp-yt-paper-dialog', 'yt-sheet-vm'].forEach(sel => {
@@ -2533,7 +2536,7 @@ async function embedPlaylistDialog(panel, options = {}) {
     panel._isEmbedding = false;
     if (!retryScheduled) finishPlaylistBusy(panel);
     // 読み込み中に押されたキーを、埋め込み完了（または最終的な失敗）後に1件ずつ処理する
-    if (!retryScheduled && document.contains(panel)) {
+    if (!retryScheduled && isCurrent()) {
       runNextPendingToggle(panel);
     }
   }
@@ -2565,10 +2568,7 @@ function initializeShortsRedirect() {
         return;
       }
       
-      // プレイリストパネルと動画監視の初期化（#secondary出現を待って実行）
-      waitForElement('#secondary', { timeout: 3000 })
-        .then(() => initializeVideoPageFeatures())
-        .catch(() => initializeVideoPageFeatures());
+      updatePlaylistPanelForNewVideo();
     }
   });
   
@@ -2680,10 +2680,7 @@ browserAPI.storage.sync.get(DEFAULT_SETTINGS).then((result) => {
   injectVolumeNormalizerScript();
   injectWatchLaterAutoRemoveScript();
 
-  // #secondary要素の出現を待って即時初期化（最大4秒、タイムアウト時はそのまま実行）
-  waitForElement('#secondary', { timeout: 4000 })
-    .then(() => initializeVideoPageFeatures())
-    .catch(() => initializeVideoPageFeatures());
+  requestPlaylistPanel();
 
   // さらに遅延して追加チェック
   setTimeout(() => {
@@ -2726,9 +2723,9 @@ browserAPI.storage.onChanged.addListener((changes) => {
         }, 500);
       }
     } else {
-      const panel = document.getElementById('youtube-unwatched-opener-playlist-panel');
+      const panel = document.getElementById(PANEL_ID);
       if (panel) {
-        panel.remove();
+        removePlaylistPanel(panel);
       }
     }
   }
@@ -2743,22 +2740,16 @@ function getCurrentVideoId() {
 
 function updatePlaylistPanelForNewVideo() {
   const newVideoId = getCurrentVideoId();
+  const existingPanel = document.getElementById(PANEL_ID);
+  if (existingPanel && existingPanel._videoId !== newVideoId) removePlaylistPanel(existingPanel);
+
   if (newVideoId !== currentVideoId) {
     currentVideoId = newVideoId;
-
-    // 既存のプレイリストパネルを削除
-    const existingPanel = document.getElementById('youtube-unwatched-opener-playlist-panel');
-    if (existingPanel) {
-      teardownPlaylistPanel(existingPanel);
-      existingPanel.remove();
-    }
 
     // 新しい動画用のプレイリストパネルを作成
     if ((window.location.pathname.startsWith('/watch') || window.location.pathname.startsWith('/shorts')) &&
         settings.showPlaylistPanel && window.location.pathname !== '/') {
-      waitForElement('#secondary', { timeout: 3000 })
-        .then(() => initializeVideoPageFeatures())
-        .catch(() => initializeVideoPageFeatures());
+      requestPlaylistPanel();
     }
 
   }
@@ -3213,6 +3204,28 @@ document.addEventListener('yt-navigate-finish', () => {
 
 // プレイリストパネル表示前のフォーカス保存用
 let savedFocusBeforePlaylistPanel = null;
+
+// 動画ページの右列ができるのを待ってパネルを作る（同じ動画への重複した依頼は1回にまとめる）
+let requestedPanelVideoId = null;
+
+function requestPlaylistPanel() {
+  const videoId = getCurrentVideoId();
+  if (!window.location.pathname.startsWith('/watch') || requestedPanelVideoId === videoId) return;
+  if (findWatchSecondary()) {
+    initializeVideoPageFeatures();
+    return;
+  }
+  requestedPanelVideoId = videoId;
+  waitForCondition(findWatchSecondary, {
+    isCancelled: () => getCurrentVideoId() !== videoId,
+    label: '動画ページの右列'
+  })
+    .then(() => initializeVideoPageFeatures())
+    .catch(() => {})
+    .then(() => {
+      if (requestedPanelVideoId === videoId) requestedPanelVideoId = null;
+    });
+}
 
 // 動画ページでの初期化処理を更新
 function initializeVideoPageFeatures() {
